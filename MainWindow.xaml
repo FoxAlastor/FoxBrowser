@@ -4,7 +4,7 @@
         xmlns:local="clr-namespace:FoxBrowser"
         Title="FoxBrowser" Width="1180" Height="760" MinWidth="760" MinHeight="480"
         Background="{StaticResource WindowBg}" Foreground="{StaticResource TextPrimary}"
-        Closing="Window_Closing" StateChanged="Window_StateChanged" SizeChanged="Window_SizeChanged" LocationChanged="Window_LocationChanged"
+        Closing="Window_Closing" StateChanged="Window_StateChanged" IsVisibleChanged="Window_IsVisibleChanged" SizeChanged="Window_SizeChanged" LocationChanged="Window_LocationChanged"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display"
         RenderOptions.ClearTypeHint="Enabled">

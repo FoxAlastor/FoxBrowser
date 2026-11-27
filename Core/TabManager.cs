@@ -23,9 +23,9 @@ public sealed class TabManager : IAsyncDisposable
     private readonly Grid _host;
     private readonly CoreWebView2Environment _environment;
     private readonly WebView2 _view;
-    private bool _audioOnly;
     private bool _minimizedMode;
     private bool _navigationInProgress;
+    private bool _lightweightBlockedResources;
     private bool _switchInProgress;
     private bool _restoringSession;
     private bool _startupNavigationMarked;
@@ -49,6 +49,7 @@ public sealed class TabManager : IAsyncDisposable
 
     public ObservableCollection<BrowserTab> Tabs { get; } = new();
     public BrowserTab? ActiveTab { get; private set; }
+    private bool AudioOnly => ActiveTab?.IsAudioOnly == true;
     public bool IsMinimizedMode => _minimizedMode;
     public bool ExtensionsAvailable { get; private set; }
     public bool SessionReady { get; private set; }
@@ -171,7 +172,6 @@ public sealed class TabManager : IAsyncDisposable
             if (ActiveTab is not null) await CaptureActiveStateAsync();
             IsElementPickerActive = false;
             ActiveTab = tab;
-            _audioOnly = tab.IsAudioOnly;
             ActiveTabStateChanged?.Invoke(this, EventArgs.Empty);
             _navigationInProgress = true;
             await UpdateDocumentCreatedScriptAsync();
@@ -218,10 +218,14 @@ public sealed class TabManager : IAsyncDisposable
 
     public async Task ToggleAudioOnlyAsync()
     {
-        if (ActiveTab is null) return;
-        _audioOnly = !_audioOnly;
-        ActiveTab.IsAudioOnly = _audioOnly;
-        await ApplyLightweightPageModeAsync(_audioOnly || _minimizedMode);
+        var tab = ActiveTab;
+        if (tab is null) return;
+        tab.IsAudioOnly = !tab.IsAudioOnly;
+        var lightweight = tab.IsAudioOnly || _minimizedMode;
+        await ApplyLightweightPageModeAsync(lightweight);
+        if (!lightweight && _lightweightBlockedResources)
+            await ReloadAfterLightweightAsync();
+        await SaveSessionAsync();
     }
 
     public async Task ToggleDarkModeAsync()
@@ -317,14 +321,14 @@ public sealed class TabManager : IAsyncDisposable
     public async Task SetMinimizedModeAsync(bool enabled)
     {
         _minimizedMode = enabled;
-        await ApplyLightweightPageModeAsync(enabled || _audioOnly);
+        await ApplyLightweightPageModeAsync(enabled || AudioOnly);
     }
 
     public async Task<string> TogglePictureInPictureAsync()
     {
         var core = _view.CoreWebView2;
         if (core is null) return "Не вдалося: WebView2 ще не готовий";
-        if (_audioOnly || _minimizedMode)
+        if (AudioOnly || _minimizedMode)
         {
             var currentPiP = await IsPictureInPictureActiveAsync();
             if (!currentPiP) return "Вимкніть режим лише аудіо, щоб скористатися PiP";
@@ -397,7 +401,7 @@ public sealed class TabManager : IAsyncDisposable
         try
         {
             var pip = await core.ExecuteScriptAsync("!!document.pictureInPictureElement");
-            if (string.Equals(pip, "\"true\"", StringComparison.OrdinalIgnoreCase)) return;
+            if (string.Equals(pip, "true", StringComparison.OrdinalIgnoreCase)) return;
         }
         catch { }
         await CaptureActiveStateAsync();
@@ -444,7 +448,12 @@ public sealed class TabManager : IAsyncDisposable
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (_minimizedMode && !_navigationInProgress) e.Cancel = true;
+        if (_minimizedMode && !_navigationInProgress)
+        {
+            e.Cancel = true;
+            return;
+        }
+        _lightweightBlockedResources = false;
         if (ActiveTab is not null) ActiveTab.IsLoading = true;
     }
 
@@ -461,7 +470,7 @@ public sealed class TabManager : IAsyncDisposable
         ActiveTab.Address = _view.Source?.ToString() ?? ActiveTab.Address;
         ActiveTab.Title = string.IsNullOrWhiteSpace(_view.CoreWebView2.DocumentTitle) ? "Нова вкладка" : _view.CoreWebView2.DocumentTitle;
         ActiveTabStateChanged?.Invoke(this, EventArgs.Empty);
-        await ApplyLightweightPageModeAsync(_audioOnly || _minimizedMode);
+        await ApplyLightweightPageModeAsync(AudioOnly || _minimizedMode);
         await ApplyDarkModeAsync(ActiveTab.IsDarkMode);
         await ApplyBlockedElementsAsync();
         await RestoreActiveStateAsync();
@@ -650,10 +659,11 @@ public sealed class TabManager : IAsyncDisposable
         var uri = e.Request.Uri;
         var host = Uri.TryCreate(uri, UriKind.Absolute, out var parsed) ? parsed.Host : string.Empty;
         var blockedHost = BlockedHosts.Any(x => host.Equals(x, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + x, StringComparison.OrdinalIgnoreCase));
-        var visualWaste = _audioOnly || _minimizedMode;
+        var visualWaste = AudioOnly || _minimizedMode;
         var blockedContext = visualWaste && (e.ResourceContext is CoreWebView2WebResourceContext.Image or CoreWebView2WebResourceContext.Font);
         var thirdPartyFrame = visualWaste && (uri.Contains("/embed/", StringComparison.OrdinalIgnoreCase) || host.Contains("livechat", StringComparison.OrdinalIgnoreCase));
         if (!blockedHost && !blockedContext && !thirdPartyFrame) return;
+        if (blockedContext || thirdPartyFrame) _lightweightBlockedResources = true;
         e.Response = _view.CoreWebView2.Environment.CreateWebResourceResponse(new MemoryStream(Array.Empty<byte>()), 204, "No Content", "");
     }
 
@@ -665,7 +675,16 @@ public sealed class TabManager : IAsyncDisposable
               (()=>{let s=document.getElementById('fox-lightweight');if(!s){s=document.createElement('style');s.id='fox-lightweight';s.textContent='img,picture,svg,canvas{display:none!important}video:not(:picture-in-picture){width:1px!important;height:1px!important;opacity:0!important;position:fixed!important;left:-10000px!important;top:-10000px!important}';document.documentElement.appendChild(s)};document.querySelectorAll('link[rel="preload"],link[rel="prefetch"],link[rel="next"]').forEach(x=>x.remove());})();
               """
             : "document.getElementById('fox-lightweight')?.remove();";
-        await _view.CoreWebView2.ExecuteScriptAsync(script);
+        try { await _view.CoreWebView2.ExecuteScriptAsync(script); } catch { }
+    }
+
+    private async Task ReloadAfterLightweightAsync()
+    {
+        var core = _view.CoreWebView2;
+        if (core is null || ActiveTab is null || _navigationInProgress) return;
+        await CaptureActiveStateAsync();
+        _navigationInProgress = true;
+        core.Reload();
     }
 
     private async Task ApplyDarkModeAsync(bool enabled)
@@ -702,7 +721,7 @@ public sealed class TabManager : IAsyncDisposable
         try
         {
             var raw = await _view.CoreWebView2!.ExecuteScriptAsync("!!document.pictureInPictureElement");
-            return string.Equals(raw, "\"true\"", StringComparison.OrdinalIgnoreCase);
+            return string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
     }

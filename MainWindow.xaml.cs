@@ -844,9 +844,17 @@ public partial class MainWindow : Window
 
     private async void Window_StateChanged(object? sender, EventArgs e)
     {
-        var minimized = WindowState == WindowState.Minimized;
-        if (!minimized) ScheduleGeometrySave();
-        if (_tabManager is not null) await _tabManager.SetMinimizedModeAsync(minimized);
+        if (WindowState != WindowState.Minimized) ScheduleGeometrySave();
+        await UpdateMinimizedModeAsync();
+    }
+
+    private async void Window_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) => await UpdateMinimizedModeAsync();
+
+    private async Task UpdateMinimizedModeAsync()
+    {
+        if (_tabManager is null) return;
+        var minimized = !IsVisible || WindowState == WindowState.Minimized;
+        await _tabManager.SetMinimizedModeAsync(minimized);
     }
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e) => ScheduleGeometrySave();
@@ -935,7 +943,7 @@ public partial class MainWindow : Window
             _geometrySaveTimer.Stop();
             SaveWindowGeometry();
             _tray?.MinimizeToTray();
-            if (_tabManager is not null) await _tabManager.SetMinimizedModeAsync(true);
+            await UpdateMinimizedModeAsync();
         }
         else
         {
