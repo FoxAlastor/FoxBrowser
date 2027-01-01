@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
+using FoxBrowser.UI;
 
 namespace FoxBrowser.Core;
 
@@ -32,6 +33,12 @@ public sealed class TabManager : IAsyncDisposable
     private int _inProgressDownloads;
     private readonly string _blockedElementsPath = Path.Combine(AppContext.BaseDirectory, "blocked-elements.json");
     private readonly Dictionary<string, List<string>> _blockedElements;
+    private readonly PasswordStore _passwordStore = new();
+    private string? _passwordBridgeScriptId;
+    private string? _youTubeNonStopScriptId;
+    private readonly HashSet<string> _pendingPasswordPrompts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PasswordEntry> _selectedPasswordEntries = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan SessionCookieLifetime = TimeSpan.FromDays(30);
 
     public TabManager(Grid host, CoreWebView2Environment environment, bool extensionsAvailable = true)
     {
@@ -85,6 +92,11 @@ public sealed class TabManager : IAsyncDisposable
         _view.CoreWebView2.HistoryChanged += OnHistoryChanged;
         _view.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
         _view.CoreWebView2.DownloadStarting += OnDownloadStarting;
+        _view.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
+        _view.CoreWebView2.Profile.IsPasswordAutosaveEnabled = false;
+        _passwordBridgeScriptId = await _view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(BuiltInScripts.PasswordBridge);
+        _youTubeNonStopScriptId = await _view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+            BuiltInScripts.YouTubeNonStop.Replace("__FOX_ENABLED__", AppSettingsStore.Load().YouTubeNonStopEnabled ? "true" : "false", StringComparison.Ordinal));
         _restoringSession = true;
         try
         {
@@ -103,6 +115,40 @@ public sealed class TabManager : IAsyncDisposable
     {
         var activeIndex = ActiveTab is not null ? Tabs.IndexOf(ActiveTab) : 0;
         await SessionStore.SaveAsync(Tabs, activeIndex);
+    }
+
+    public async Task PersistSessionCookiesAsync()
+    {
+        try
+        {
+            if (!AppSettingsStore.Load().KeepSessionCookies) return;
+            var core = _view.CoreWebView2;
+            if (core is null) return;
+            var cookies = await core.CookieManager.GetCookiesAsync(null);
+            foreach (var cookie in cookies)
+            {
+                if (!cookie.IsSession || IsBlockedCookieDomain(cookie.Domain)) continue;
+                cookie.Expires = DateTime.UtcNow.Add(SessionCookieLifetime);
+                core.CookieManager.AddOrUpdateCookie(cookie);
+            }
+        }
+        catch { }
+    }
+
+    public async Task SetYouTubeNonStopEnabledAsync(bool enabled)
+    {
+        AppSettingsStore.Update(settings => settings.YouTubeNonStopEnabled = enabled);
+        var core = _view.CoreWebView2;
+        if (core is null) return;
+        try
+        {
+            await core.ExecuteScriptAsync($"if(window.__foxNonStop)window.__foxNonStop.enabled={enabled.ToString().ToLowerInvariant()};");
+            if (!string.IsNullOrWhiteSpace(_youTubeNonStopScriptId))
+                core.RemoveScriptToExecuteOnDocumentCreated(_youTubeNonStopScriptId);
+            _youTubeNonStopScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                BuiltInScripts.YouTubeNonStop.Replace("__FOX_ENABLED__", enabled ? "true" : "false", StringComparison.Ordinal));
+        }
+        catch { }
     }
 
     private async Task RestoreSessionOrDefaultAsync()
@@ -443,7 +489,21 @@ public sealed class TabManager : IAsyncDisposable
     {
         if (ActiveTab is not null) await CaptureActiveStateAsync();
         await SaveSessionAsync();
-        _view.Dispose();
+        var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Handler(object? sender, CoreWebView2BrowserProcessExitedEventArgs e) => exited.TrySetResult(true);
+        _environment.BrowserProcessExited += Handler;
+        try
+        {
+            var core = _view.CoreWebView2;
+            if (core is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(_passwordBridgeScriptId)) core.RemoveScriptToExecuteOnDocumentCreated(_passwordBridgeScriptId);
+                if (!string.IsNullOrWhiteSpace(_youTubeNonStopScriptId)) core.RemoveScriptToExecuteOnDocumentCreated(_youTubeNonStopScriptId);
+            }
+            _view.Dispose();
+            await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        }
+        finally { _environment.BrowserProcessExited -= Handler; }
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
@@ -474,6 +534,7 @@ public sealed class TabManager : IAsyncDisposable
         await ApplyDarkModeAsync(ActiveTab.IsDarkMode);
         await ApplyBlockedElementsAsync();
         await RestoreActiveStateAsync();
+        await TryAutoFillPasswordAsync();
         await SaveSessionAsync();
     }
 
@@ -519,7 +580,13 @@ public sealed class TabManager : IAsyncDisposable
             var payload = JsonSerializer.Deserialize<string>(e.WebMessageAsJson);
             if (string.IsNullOrWhiteSpace(payload)) return;
             using var document = JsonDocument.Parse(payload);
-            if (!document.RootElement.TryGetProperty("type", out var type) || type.GetString() != "fox-block-element") return;
+            if (!document.RootElement.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String) return;
+            if (type.GetString() == "fox-password")
+            {
+                HandlePasswordMessage(document.RootElement, e.Source);
+                return;
+            }
+            if (type.GetString() != "fox-block-element") return;
             var selector = document.RootElement.GetProperty("selector").GetString();
             var host = GetCurrentHost();
             if (string.IsNullOrWhiteSpace(selector) || string.IsNullOrWhiteSpace(host)) return;
@@ -532,6 +599,90 @@ public sealed class TabManager : IAsyncDisposable
             _ = ApplyBlockedElementsAsync();
         }
         catch (JsonException) { }
+    }
+
+    private void HandlePasswordMessage(JsonElement payload, string source)
+    {
+        try
+        {
+            var origin = PasswordStore.CanonicalOrigin(source);
+            if (!payload.TryGetProperty("user", out var userElement) || userElement.ValueKind != JsonValueKind.String ||
+                !payload.TryGetProperty("password", out var passwordElement) || passwordElement.ValueKind != JsonValueKind.String) return;
+            var username = userElement.GetString() ?? string.Empty;
+            var password = passwordElement.GetString() ?? string.Empty;
+            if (password.Length == 0 || _passwordStore.IsExcludedOrigin(origin) || !AppSettingsStore.Load().AskToSavePasswords) return;
+            var entries = _passwordStore.GetEntriesForOrigin(origin);
+            if (entries.Any(x => string.Equals(x.Username, username, StringComparison.Ordinal) && string.Equals(x.Password, password, StringComparison.Ordinal))) return;
+            var pendingKey = origin + "\n" + username;
+            if (!_pendingPasswordPrompts.Add(pendingKey)) return;
+            try
+            {
+                var choice = PasswordPromptWindow.Show(origin, username);
+                if (choice == PasswordPromptChoice.Save)
+                {
+                    _passwordStore.SaveEntry(origin, username, password);
+                    var saved = _passwordStore.GetEntriesForOrigin(origin).Any(x =>
+                        string.Equals(x.Username, username, StringComparison.Ordinal) &&
+                        string.Equals(x.Password, password, StringComparison.Ordinal));
+                    if (!saved) throw new IOException("Не вдалося підтвердити збереження пароля у passwords.dat.");
+                }
+                else if (choice == PasswordPromptChoice.Never) _passwordStore.AddExcludedDomain(new Uri(origin).Host);
+            }
+            finally { _pendingPasswordPrompts.Remove(pendingKey); }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(ex.Message, "Менеджер паролів", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async Task TryAutoFillPasswordAsync()
+    {
+        try
+        {
+            var core = _view.CoreWebView2;
+            var source = core?.Source;
+            if (core is null || string.IsNullOrWhiteSpace(source)) return;
+            var origin = PasswordStore.CanonicalOrigin(source);
+            var entries = _passwordStore.GetEntriesForOrigin(origin);
+            if (entries.Count == 0) return;
+            var hasLoginField = await core.ExecuteScriptAsync("(()=>{const p=!!document.querySelector('input[type=\"password\"]');const u=[...document.querySelectorAll('input')].some(x=>/^(email|text|tel)$/i.test(x.type)&&!/search|otp|code/i.test((x.name||'')+' '+(x.id||'')));return p||u;})()");
+            if (!string.Equals(hasLoginField, "true", StringComparison.OrdinalIgnoreCase)) return;
+            var selected = entries.Count == 1 ? entries[0] :
+                (_selectedPasswordEntries.TryGetValue(origin, out var previous) && entries.Contains(previous)
+                    ? previous
+                    : PasswordPromptWindow.SelectAccount(entries));
+            if (selected is null) return;
+            if (entries.Count > 1) _selectedPasswordEntries[origin] = selected;
+            var userJson = JsonSerializer.Serialize(selected.Username);
+            var passwordJson = JsonSerializer.Serialize(selected.Password);
+            var originJson = JsonSerializer.Serialize(origin);
+            const string scriptTemplate = """
+                (()=>{try{
+                  if(location.origin!==__ORIGIN__)return;
+                  const p=document.querySelector('input[type="password"]');
+                  const inputs=[...document.querySelectorAll('input')];
+                  const u=inputs.find(x=>x!==p&&/^(email|text|tel)$/i.test(x.type)&&!/search|otp|code/i.test((x.name||'')+' '+(x.id||'')));
+                  if(u){u.value=__USERNAME__;u.dispatchEvent(new Event('input',{bubbles:true}));u.dispatchEvent(new Event('change',{bubbles:true}));}
+                  if(p){p.value=__PASSWORD__;p.dispatchEvent(new Event('input',{bubbles:true}));p.dispatchEvent(new Event('change',{bubbles:true}));}
+                }catch{}})();
+                """;
+            var script = scriptTemplate
+                .Replace("__ORIGIN__", originJson, StringComparison.Ordinal)
+                .Replace("__USERNAME__", userJson, StringComparison.Ordinal)
+                .Replace("__PASSWORD__", passwordJson, StringComparison.Ordinal);
+            await core.ExecuteScriptAsync(script);
+            if (await core.ExecuteScriptAsync("!!document.querySelector('input[type=\"password\"]')") == "true")
+                _selectedPasswordEntries.Remove(origin);
+        }
+        catch { }
+    }
+
+    private static bool IsBlockedCookieDomain(string? domain)
+    {
+        var host = (domain ?? string.Empty).TrimStart('.');
+        return BlockedHosts.Any(blocked => host.Equals(blocked, StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith("." + blocked, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task ApplyBlockedElementsAsync()

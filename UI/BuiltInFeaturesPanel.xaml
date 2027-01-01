@@ -1,0 +1,10 @@
+<UserControl x:Class="FoxBrowser.UI.BuiltInFeaturesPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel>
+        <CheckBox x:Name="YouTubeNonStopCheck" Foreground="#F2F4F7"
+                  Checked="YouTubeNonStop_Changed" Unchecked="YouTubeNonStop_Changed">
+            <TextBlock Text="YouTube NonStop: автоматично натискати «Продовжити перегляд»" TextWrapping="Wrap" />
+        </CheckBox>
+    </StackPanel>
+</UserControl>

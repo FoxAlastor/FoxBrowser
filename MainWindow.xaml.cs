@@ -27,7 +27,11 @@ public partial class MainWindow : Window
     private TabManager? _tabManager;
     private TrayIconManager? _tray;
     private bool _allowClose;
-    private bool _closingAfterSessionSave;
+    private bool _shutdownCleanupStarted;
+    private bool _shutdownCleanupDone;
+    private int _watchdogCookieTicks;
+    private bool _cookiePersistInProgress;
+    private Task? _watchdogOperation;
     private readonly DispatcherTimer _watchdogTimer = new() { Interval = TimeSpan.FromSeconds(30) };
     private AudioSessionLabeler? _audioLabeler;
     private bool _updatingDarkModeMenu;
@@ -256,7 +260,7 @@ public partial class MainWindow : Window
                 _audioLabeler = null;
             }
             PinnedExtensionStrip.ItemsSource = _tabManager.ExtensionManager?.PinnedExtensions;
-            _watchdogTimer.Tick += async (_, _) => await _tabManager.SoftReloadIfNeededAsync();
+            _watchdogTimer.Tick += WatchdogTimer_Tick;
             _watchdogTimer.Start();
             BrowserStatus.Visibility = Visibility.Collapsed;
             RefreshAddressBar();
@@ -452,6 +456,7 @@ public partial class MainWindow : Window
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
         var window = new SettingsWindow(_appSettings, ApplyAppIdentity, ApplyAddressBarSettings, () => _topPanelVisible, ApplyWindowSettings) { Owner = this };
+        window.InitializeTabManager(_tabManager);
         window.ShowDialog();
     }
 
@@ -852,9 +857,34 @@ public partial class MainWindow : Window
 
     private async Task UpdateMinimizedModeAsync()
     {
-        if (_tabManager is null) return;
+        if (_shutdownCleanupStarted || _shutdownCleanupDone || _tabManager is null) return;
         var minimized = !IsVisible || WindowState == WindowState.Minimized;
         await _tabManager.SetMinimizedModeAsync(minimized);
+    }
+
+    private async void WatchdogTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_shutdownCleanupStarted || _shutdownCleanupDone || _tabManager is null || _watchdogOperation is not null) return;
+        var manager = _tabManager;
+        var operation = RunWatchdogOperationAsync(manager);
+        _watchdogOperation = operation;
+        try { await operation; }
+        finally
+        {
+            if (ReferenceEquals(_watchdogOperation, operation)) _watchdogOperation = null;
+        }
+    }
+
+    private async Task RunWatchdogOperationAsync(TabManager manager)
+    {
+        await manager.SoftReloadIfNeededAsync();
+        if (_shutdownCleanupStarted || _shutdownCleanupDone || !ReferenceEquals(_tabManager, manager)) return;
+        _watchdogCookieTicks++;
+        if (_watchdogCookieTicks < 10 || _cookiePersistInProgress) return;
+        _watchdogCookieTicks = 0;
+        _cookiePersistInProgress = true;
+        try { await manager.PersistSessionCookiesAsync(); }
+        finally { _cookiePersistInProgress = false; }
     }
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e) => ScheduleGeometrySave();
@@ -943,25 +973,47 @@ public partial class MainWindow : Window
             _geometrySaveTimer.Stop();
             SaveWindowGeometry();
             _tray?.MinimizeToTray();
+            if (_tabManager is not null)
+                await _tabManager.PersistSessionCookiesAsync();
             await UpdateMinimizedModeAsync();
+            return;
         }
-        else
+
+        if (_shutdownCleanupDone) return;
+        e.Cancel = true;
+        if (_shutdownCleanupStarted) return;
+        _shutdownCleanupStarted = true;
+        _geometrySaveTimer.Stop();
+        _watchdogTimer.Stop();
+        _addressBarTimer.Stop();
+        SaveWindowGeometry();
+        try
         {
-            if (!_closingAfterSessionSave)
+            if (_watchdogOperation is not null)
+                await _watchdogOperation;
+            if (_tabManager is not null)
             {
-                e.Cancel = true;
-                _closingAfterSessionSave = true;
-                if (_tabManager is not null) await _tabManager.SaveSessionAsync();
-                Close();
-                return;
+                await _tabManager.PersistSessionCookiesAsync();
+                await _tabManager.DisposeAsync();
             }
-            _geometrySaveTimer.Stop();
-            SaveWindowGeometry();
-            _watchdogTimer.Stop();
-            _addressBarTimer.Stop();
+        }
+        catch
+        {
+            // Shutdown must continue even when browser/profile cleanup fails.
+        }
+        finally
+        {
             _tray?.Dispose();
             _audioLabeler?.Dispose();
-            if (_tabManager is not null) await _tabManager.DisposeAsync();
+            try
+            {
+                var path = Path.Combine(AppContext.BaseDirectory, "profile-last-closed.txt");
+                File.WriteAllText(path, DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture));
+            }
+            catch { }
+            _shutdownCleanupDone = true;
+            _shutdownCleanupStarted = false;
+            Close();
         }
     }
 

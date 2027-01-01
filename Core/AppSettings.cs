@@ -19,6 +19,9 @@ public sealed class AppSettings
     public bool RememberTopPanelState { get; set; }
     public bool TopPanelHidden { get; set; }
     public bool AddressBarHidden { get; set; }
+    public bool AskToSavePasswords { get; set; } = true;
+    public bool KeepSessionCookies { get; set; } = true;
+    public bool YouTubeNonStopEnabled { get; set; } = true;
 }
 
 public static class AppSettingsStore

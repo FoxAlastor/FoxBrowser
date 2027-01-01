@@ -4,3 +4,6 @@ obj/
 *.user
 *.suo
 AI/
+passwords.dat
+passwords.dat.tmp
+profile-last-closed.txt

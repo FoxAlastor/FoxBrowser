@@ -7,9 +7,12 @@ namespace FoxBrowser.UI;
 
 public partial class SettingsWindow : Window
 {
+    private readonly AppSettings _settings;
+
     public SettingsWindow(AppSettings settings, Action<AppSettings> applyIdentity, Action<AppSettings> applyAddressBar, Func<bool> isTopPanelVisible, Action<AppSettings> applyWindowSettings)
     {
         InitializeComponent();
+        _settings = settings;
         SourceInitialized += SettingsWindow_SourceInitialized;
         ContentRendered += SettingsWindow_ContentRendered;
         IdentityPanel.Initialize(settings, applyIdentity);
@@ -19,6 +22,15 @@ public partial class SettingsWindow : Window
             applyAddressBar(updated);
         };
         WindowPanel.Initialize(settings, isTopPanelVisible, applyWindowSettings);
+        PasswordPanel.Initialize(settings);
+        ProfileDataPanel.Initialize(settings, null);
+        BuiltInFeaturesPanel.Initialize(settings, null);
+    }
+
+    public void InitializeTabManager(TabManager? tabManager)
+    {
+        ProfileDataPanel.Initialize(_settings, tabManager);
+        BuiltInFeaturesPanel.Initialize(_settings, tabManager);
     }
 
     private void SettingsWindow_SourceInitialized(object? sender, EventArgs e)

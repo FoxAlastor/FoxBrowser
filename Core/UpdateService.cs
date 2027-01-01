@@ -36,7 +36,8 @@ public sealed class UpdateService
     private static readonly string[] UserDataFileNames =
     {
         "settings.json", "session.json", "blocked-elements.json", "extension-options.json",
-        "extension-ui.json", "pinned-extensions.json", "startup-trace.on", "startup-trace.log", "custom_icon.ico"
+        "extension-ui.json", "pinned-extensions.json", "startup-trace.on", "startup-trace.log", "custom_icon.ico",
+        "passwords.dat", "profile-last-closed.txt"
     };
 
     public static Version CurrentVersion => NormalizeVersion(typeof(FoxBrowser.App).Assembly.GetName().Version ?? new Version(0, 0, 0, 0));

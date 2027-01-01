@@ -70,7 +70,7 @@ public partial class UpdatePanel : System.Windows.Controls.UserControl
                 return;
             }
             System.Windows.Window.GetWindow(this)?.Close();
-            Dispatcher.BeginInvoke(new Action(() =>
+            _ = Dispatcher.BeginInvoke(new Action(() =>
                 (System.Windows.Application.Current.MainWindow as FoxBrowser.MainWindow)?.ExitApplication()));
         }
         catch (OperationCanceledException)
